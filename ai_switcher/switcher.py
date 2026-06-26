@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
 """
-AI Mining Profit Switcher — v3.0
+AI Mining Profit Switcher — v4.0 (AgentSwarm Edition)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-v3.0 — Полная интеграция ML:
-  ✓ LinearPredictor   — решения принимаются по прогнозу 2ч вперёд
-  ✓ MomentumAnalyzer  — бонус ускоряющимся трендам
-  ✓ VolatilityEngine  — адаптивный интервал (10–60 мин)
-  ✓ AnomalyDetector   — Z-score детектор падения хешрейта
-  ✓ EfficiencyRanker  — ранжирование по USD/Ватт
-  ✓ CoinCorrelation   — матрица корреляций между монетами
-  ✓ PoolOptimizer     — выбор пула с наименьшей латентностью
-  ✓ Adaptive interval — рынок нестабилен → чаще, стабилен → реже
+Архитектура: 5 параллельных AI агентов + тонкий главный цикл.
+
+  Агенты работают в фоне непрерывно → данные всегда свежие.
+  Главный цикл только ЧИТАЕТ готовые решения из AgentBus.
+
+  Время цикла v3: ~15–30с (последовательные API вызовы + ML)
+  Время цикла v4: ~1–2с   (только чтение из шины + действие)
+
+  Агент → Задача                    → Интервал
+  ──────────────────────────────────────────────
+  1. MarketOracle     → Цены + WTM  → 5 мин
+  2. NetworkIntel     → Сложность   → 10 мин
+  3. PoolScout        → Латентность → 15 мин
+  4. ProfitCalc       → ML + скоры  → 2 мин
+  5. DecisionMaker    → Рекомендация → 1 мин
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 """
 
 import json
 import logging
-import math
 import os
-import statistics
 import subprocess
 import time
 from dataclasses import asdict, dataclass, field
@@ -28,6 +32,7 @@ from typing import Optional
 
 import requests
 
+from agents import AgentSwarm, Recommendation
 from ml_engine import MLEngine
 from pool_optimizer import PoolOptimizer
 
@@ -48,7 +53,6 @@ NVIDIA_CONTAINER = "mining-nvidia"
 AMD_CONTAINER    = "mining-amd"
 MAX_HISTORY      = 48
 
-# ─── GPU монеты ──────────────────────────────────────────────────────────────
 GPU_COINS: dict[str, dict] = {
     "Ergo":             {"algo": "AUTOLYKOS2", "coin_id": "ergo"},
     "Ethereum Classic": {"algo": "ETCHASH",    "coin_id": "ethereum-classic"},
@@ -66,109 +70,60 @@ logging.basicConfig(
     format="%(asctime)s  %(levelname)-8s %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-log = logging.getLogger("ai-switcher")
+log = logging.getLogger("switcher")
 
 
 # ─── Типы данных ─────────────────────────────────────────────────────────────
 
 @dataclass
 class ProfitRecord:
-    timestamp: str
-    usd_gross: float
-    usd_net:   float
+    timestamp:   str
+    usd_gross:   float
+    usd_net:     float
     btc_revenue: float
 
 
 @dataclass
 class MinerStats:
-    hashrate_h:       float = 0.0
-    accepted_shares:  int   = 0
-    rejected_shares:  int   = 0
-    uptime_sec:       int   = 0
-    error: Optional[str]    = None
-
-
-@dataclass
-class CoinAnalysis:
-    name:              str
-    algo:              str
-    usd_gross:         float
-    usd_net:           float
-    electricity_cost:  float
-    trend_pct:         float
-    stability_score:   float
-    final_score:       float    # v3: ML-enhanced score
-    history_points:    int
-    # v3 новые поля
-    predicted_usd_2h:  float = 0.0
-    pred_confidence:   float = 0.0
-    pred_direction:    str   = "stable"
-    momentum_accel:    bool  = False
-    usd_per_watt:      float = 0.0
+    hashrate_h:      float = 0.0
+    accepted_shares: int   = 0
+    rejected_shares: int   = 0
+    uptime_sec:      int   = 0
+    error: Optional[str]   = None
 
 
 @dataclass
 class SwitcherState:
-    current_gpu_coin:   Optional[str]  = None
-    current_gpu_score:  float          = 0.0
-    last_daily_report:  Optional[str]  = None
-    history:            dict[str, list[dict]] = field(default_factory=dict)
-    total_switches:     int            = 0
-    start_time:         str            = field(default_factory=lambda: datetime.now().isoformat())
-    cpu_hr_history:     list[float]    = field(default_factory=list)
-    gpu_hr_history:     list[float]    = field(default_factory=list)
+    current_gpu_coin:  Optional[str]       = None
+    current_gpu_score: float               = 0.0
+    last_daily_report: Optional[str]       = None
+    history:           dict[str, list[dict]] = field(default_factory=dict)
+    total_switches:    int                 = 0
+    start_time:        str                 = field(
+        default_factory=lambda: datetime.now().isoformat())
+    cpu_hr_history:    list[float]         = field(default_factory=list)
+    gpu_hr_history:    list[float]         = field(default_factory=list)
 
 
-# ─── HTTP запросы ─────────────────────────────────────────────────────────────
+# ─── Вспомогательные функции ─────────────────────────────────────────────────
 
-def http_get(url: str, timeout: int = 15) -> Optional[dict]:
+def _http_get(url: str, timeout: int = 5) -> Optional[dict]:
     try:
-        resp = requests.get(url, timeout=timeout,
-                            headers={"User-Agent": "mining-ai-switcher/3.0"})
-        resp.raise_for_status()
-        return resp.json()  # type: ignore[no-any-return]
-    except Exception as e:
-        log.debug(f"HTTP [{url[:55]}]: {e}")
+        r = requests.get(url, timeout=timeout,
+                         headers={"User-Agent": "mining-switcher/4.0"})
+        r.raise_for_status()
+        return r.json()  # type: ignore[no-any-return]
+    except Exception:
         return None
 
 
-# ─── Рыночные данные ─────────────────────────────────────────────────────────
+def calc_electricity_cost(include_gpu: bool = False) -> float:
+    watts = POWER_CPU_WATTS + (POWER_GPU_WATTS if include_gpu else 0)
+    return (watts / 1000.0) * 24.0 * ELECTRICITY_KWH_PRICE
 
-def get_coin_prices() -> dict[str, float]:
-    ids = "monero,ergo,ethereum-classic,ravencoin,kaspa,alephium,zelcash,iron-fish,nexa,bitcoin"
-    data = http_get(f"https://api.coingecko.com/api/v3/simple/price?ids={ids}&vs_currencies=usd")
-    if not data:
-        return {}
-    return {k: float(v.get("usd", 0)) for k, v in data.items()}
-
-
-def get_whattomine_coins() -> dict[str, dict]:
-    data = http_get("https://whattomine.com/coins.json")
-    if not data:
-        return {}
-    return data.get("coins", {})  # type: ignore[return-value]
-
-
-def get_moneroocean_algo() -> str:
-    data = http_get("https://api.moneroocean.stream/info")
-    return str(data.get("algo", "rx/0")) if data else "rx/0"
-
-
-def get_moneroocean_profit_xmr(wallet: str) -> float:
-    if not wallet:
-        return 0.0
-    data = http_get(f"https://api.moneroocean.stream/miner/{wallet}/chart/profit/alltime")
-    if data and isinstance(data, dict):
-        values = [float(v) for v in data.values() if v]
-        if values:
-            return values[-1] / 1e12
-    return 0.0
-
-
-# ─── Статистика майнеров ──────────────────────────────────────────────────────
 
 def get_xmrig_stats() -> MinerStats:
-    data = http_get("http://mining-cpu:13337/2/summary", timeout=5)
+    data = _http_get("http://mining-cpu:13337/2/summary")
     if not data:
         return MinerStats(error="недоступен")
     try:
@@ -181,34 +136,27 @@ def get_xmrig_stats() -> MinerStats:
                           rejected_shares=max(0, tot - acc),
                           uptime_sec=int(data.get("uptime", 0)))
     except Exception:
-        return MinerStats(error="ошибка парсинга")
+        return MinerStats(error="ошибка")
 
 
-def get_lolminer_stats() -> MinerStats:
-    container = NVIDIA_CONTAINER if GPU_TYPE == "nvidia" else AMD_CONTAINER
-    data = http_get(f"http://{container}:16000", timeout=5)
-    if not data:
-        return MinerStats(error="недоступен")
-    try:
-        gpus    = data.get("GPUs", [{}])
-        total   = sum(float(g.get("Performance", {}).get("Hashrate [H/s]", 0)) for g in gpus)
-        session = data.get("Session", {})
-        return MinerStats(hashrate_h=total,
-                          accepted_shares=int(session.get("Accepted", 0)),
-                          rejected_shares=int(session.get("Rejected", 0)),
-                          uptime_sec=int(session.get("Uptime", 0)))
-    except Exception:
-        return MinerStats(error="ошибка парсинга")
+def get_moneroocean_profit_xmr(wallet: str) -> float:
+    if not wallet:
+        return 0.0
+    data = _http_get(
+        f"https://api.moneroocean.stream/miner/{wallet}/chart/profit/alltime", timeout=10)
+    if data and isinstance(data, dict):
+        values = [float(v) for v in data.values() if v]
+        if values:
+            return values[-1] / 1e12
+    return 0.0
 
 
-# ─── Электричество ────────────────────────────────────────────────────────────
+def fmt_hr(h: float) -> str:
+    for unit, div in [("TH/s", 1e12), ("GH/s", 1e9), ("MH/s", 1e6), ("KH/s", 1e3)]:
+        if h >= div:
+            return f"{h/div:.2f} {unit}"
+    return f"{h:.0f} H/s" if h > 0 else "—"
 
-def calc_electricity_cost(include_gpu: bool = False) -> float:
-    watts = POWER_CPU_WATTS + (POWER_GPU_WATTS if include_gpu else 0)
-    return (watts / 1000.0) * 24.0 * ELECTRICITY_KWH_PRICE
-
-
-# ─── История ──────────────────────────────────────────────────────────────────
 
 def add_to_history(history: dict[str, list[dict]],
                    coin: str, record: ProfitRecord) -> None:
@@ -219,148 +167,17 @@ def add_to_history(history: dict[str, list[dict]],
         history[coin] = history[coin][-MAX_HISTORY:]
 
 
-def calc_trend(records: list[dict]) -> float:
-    if len(records) < 4:
-        return 0.0
-    values = [r["usd_net"] for r in records]
-    q = max(1, len(values) // 4)
-    old = statistics.mean(values[:q])
-    new = statistics.mean(values[-q:])
-    return (new - old) / old * 100.0 if old > 0 else 0.0
-
-
-def calc_stability(records: list[dict]) -> float:
-    if len(records) < 3:
-        return 0.5
-    values = [r["usd_net"] for r in records if r["usd_net"] > 0]
-    if not values or statistics.mean(values) <= 0:
-        return 0.0
-    cv = statistics.stdev(values) / statistics.mean(values)
-    return float(math.exp(-cv))
-
-
-# ─── ML-Enhanced Scoring (v3) ─────────────────────────────────────────────────
-
-def compute_score_v3(analysis: CoinAnalysis) -> float:
-    """
-    Итоговый балл монеты v3 с учётом ML-предсказания.
-
-    Формула:
-      base     = текущая net прибыль
-      ml_blend = 30% base + 70% предсказание 2ч (если уверенность > 0.3)
-      score    = ml_blend
-               × (1 + trend_bonus)       ← тренд ±15%
-               × stability_weight         ← стабильность 0.85–1.0
-               × momentum_bonus           ← +5% если тренд ускоряется
-               × efficiency_weight        ← бонус за высокий USD/Ватт
-    """
-    # База
-    base = analysis.usd_net
-
-    # ML предсказание (блендируем текущее и прогноз)
-    if analysis.pred_confidence > 0.3 and analysis.predicted_usd_2h > 0:
-        ml_blend = 0.30 * base + 0.70 * analysis.predicted_usd_2h
-        ml_blend *= (0.70 + 0.30 * analysis.pred_confidence)
-    else:
-        ml_blend = base
-
-    # Тренд: ±15%
-    trend_bonus = min(max(analysis.trend_pct * 0.03, -0.15), 0.15)
-
-    # Стабильность: 0.85–1.0
-    stability_w = 0.85 + analysis.stability_score * 0.15
-
-    # Импульс: +5% если ускоряется
-    momentum_bonus = 1.05 if analysis.momentum_accel else 1.0
-
-    # Эффективность: мягкий бонус за высокий USD/кВт
-    # USD/Ватт·день нормализуем: 0.001 → +0%, 0.01 → +10%
-    eff_bonus = 1.0 + min(analysis.usd_per_watt * 10.0, 0.15)
-
-    return ml_blend * (1.0 + trend_bonus) * stability_w * momentum_bonus * eff_bonus
-
-
-# ─── Анализ GPU монет с ML ────────────────────────────────────────────────────
-
-def analyze_gpu_coins_v3(
-    wt_coins:    dict,
-    prices:      dict[str, float],
-    history:     dict[str, list[dict]],
-    ml:          MLEngine,
-    pool_opt:    PoolOptimizer,
-) -> list[CoinAnalysis]:
-    """Полный ML-enhanced анализ GPU монет."""
-    elec    = calc_electricity_cost(include_gpu=True)
-    results: list[CoinAnalysis] = []
-
-    # Словарь значений для ML
-    coin_values: dict[str, list[float]] = {}
-    for coin_name in GPU_COINS:
-        recs = history.get(coin_name, [])
-        coin_values[coin_name] = [r["usd_net"] for r in recs]
-
-    for coin_name, coin_cfg in GPU_COINS.items():
-        coin_id   = coin_cfg["coin_id"]
-        btc_rev   = 0.0
-        usd_gross = 0.0
-
-        for wt_name, wt_data in wt_coins.items():
-            if coin_id.lower() in wt_name.lower() or coin_name.lower() in wt_name.lower():
-                btc_rev   = float(wt_data.get("btc_revenue", 0) or 0)
-                usd_gross = btc_rev * prices.get("bitcoin", 60000)
-                break
-
-        if usd_gross <= 0 and coin_id in prices and prices[coin_id] > 0:
-            usd_gross = prices[coin_id] * 0.001
-
-        usd_net   = max(0.0, usd_gross - elec)
-        records   = history.get(coin_name, [])
-        values    = coin_values[coin_name]
-        trend     = calc_trend(records)
-        stability = calc_stability(records)
-
-        # ML: предсказание 2ч вперёд
-        pred = ml.predictor.predict(values, CHECK_INTERVAL, hours_ahead=2.0)
-        pred_usd  = pred.predicted_usd  if pred else usd_net
-        pred_conf = pred.confidence     if pred else 0.0
-        pred_dir  = pred.trend_dir      if pred else "stable"
-
-        # ML: импульс
-        mom = ml.momentum.analyze(values)
-        is_accel = mom.is_accelerating if mom else False
-
-        # Эффективность USD/Ватт·день
-        usd_per_watt = usd_net / POWER_GPU_WATTS if POWER_GPU_WATTS > 0 else 0.0
-
-        analysis = CoinAnalysis(
-            name=coin_name, algo=coin_cfg["algo"],
-            usd_gross=usd_gross, usd_net=usd_net,
-            electricity_cost=elec, trend_pct=trend,
-            stability_score=stability, final_score=0.0,
-            history_points=len(records),
-            predicted_usd_2h=pred_usd, pred_confidence=pred_conf,
-            pred_direction=pred_dir, momentum_accel=is_accel,
-            usd_per_watt=usd_per_watt,
-        )
-        analysis.final_score = compute_score_v3(analysis)
-        results.append(analysis)
-
-    results.sort(key=lambda x: x.final_score, reverse=True)
-    return results
-
-
-# ─── Контейнеры и конфиг ─────────────────────────────────────────────────────
+# ─── Docker + конфиг ─────────────────────────────────────────────────────────
 
 def restart_container(name: str) -> bool:
     try:
         r = subprocess.run(["docker", "restart", name],
                            capture_output=True, text=True, timeout=30)
-        ok = r.returncode == 0
-        if ok:
+        if r.returncode == 0:
             log.info(f"  Контейнер {name} перезапущен")
-        else:
-            log.warning(f"  Ошибка рестарта {name}: {r.stderr.strip()}")
-        return ok
+            return True
+        log.warning(f"  Ошибка рестарта {name}: {r.stderr.strip()}")
+        return False
     except Exception as e:
         log.warning(f"  Docker: {e}")
         return False
@@ -368,13 +185,12 @@ def restart_container(name: str) -> bool:
 
 def write_gpu_config(coin_name: str, coin_cfg: dict, pool_str: str) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    config = (
-        f"# AI Switcher v3.0 — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+    (CONFIG_DIR / "gpu_config.env").write_text(
+        f"# AI Switcher v4.0 — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"ALGO={coin_cfg['algo']}\n"
         f"POOL={pool_str}\n"
         f"COIN={coin_name}\n"
     )
-    (CONFIG_DIR / "gpu_config.env").write_text(config)
 
 
 def push_event(event_type: str, message: str, extra: Optional[dict] = None) -> None:
@@ -386,13 +202,13 @@ def push_event(event_type: str, message: str, extra: Optional[dict] = None) -> N
             events = json.loads(path.read_text())
         except Exception:
             events = []
-    event: dict = {"type": event_type,
-                   "timestamp": datetime.now().isoformat(),
-                   "message": message}
+    ev: dict = {"type": event_type,
+                "timestamp": datetime.now().isoformat(),
+                "message": message}
     if extra:
-        event.update(extra)
-    events = (events + [event])[-100:]
-    path.write_text(json.dumps(events, ensure_ascii=False, indent=2))
+        ev.update(extra)
+    (CONFIG_DIR / "events.json").write_text(
+        json.dumps((events + [ev])[-100:], ensure_ascii=False, indent=2))
 
 
 def save_state(state: SwitcherState) -> None:
@@ -422,71 +238,71 @@ def load_state() -> SwitcherState:
     return SwitcherState()
 
 
-# ─── Форматирование ───────────────────────────────────────────────────────────
-
-def fmt_hr(h: float) -> str:
-    for unit, div in [("TH/s", 1e12), ("GH/s", 1e9), ("MH/s", 1e6), ("KH/s", 1e3)]:
-        if h >= div:
-            return f"{h/div:.2f} {unit}"
-    return f"{h:.0f} H/s" if h > 0 else "—"
-
-
-def fmt_trend(t: float) -> str:
-    if t > 1:
-        return f"↑+{t:.1f}%"
-    if t < -1:
-        return f"↓{t:.1f}%"
-    return f"→{t:.1f}%"
-
-
-def fmt_pred(c: CoinAnalysis) -> str:
-    arrow = {"up": "↑", "down": "↓", "stable": "→"}.get(c.pred_direction, "→")
-    if c.pred_confidence > 0.3:
-        return f"{arrow}${c.predicted_usd_2h:.5f} (c={c.pred_confidence:.2f})"
-    return "нет данных"
-
-
 # ─── Главный класс ────────────────────────────────────────────────────────────
 
-class AISwitcher:
+class MiningController:
+    """
+    Тонкий главный контроллер v4.0.
+
+    Делегирует аналитику AgentSwarm, сам только:
+      • Читает Recommendation от Agent5
+      • Применяет переключение GPU при необходимости
+      • Мониторит CPU хешрейт и аномалии
+      • Пишет историю, состояние, события
+      • Формирует ежедневный отчёт
+    """
+
     def __init__(self) -> None:
-        self.state            = load_state()
-        self.ml               = MLEngine(interval_sec=CHECK_INTERVAL)
-        self.pool_opt         = PoolOptimizer(config_dir=CONFIG_DIR)
-        self.current_interval = CHECK_INTERVAL   # адаптивный интервал
+        self.state    = load_state()
+        self.ml       = MLEngine(interval_sec=CHECK_INTERVAL)
+        self.pool_opt = PoolOptimizer(config_dir=CONFIG_DIR)
+        self.current_interval = CHECK_INTERVAL
 
-    # ── Один цикл анализа ──────────────────────────────────────────────────
+        # Создаём AgentSwarm — передаём state по ссылке (агенты читают history)
+        self.swarm = AgentSwarm(
+            ml=self.ml,
+            pool_opt=self.pool_opt,
+            state_ref=self.state,
+            gpu_watts=POWER_GPU_WATTS,
+            elec_kwh_price=ELECTRICITY_KWH_PRICE,
+            elec_cost_fn=calc_electricity_cost,
+            interval_sec=CHECK_INTERVAL,
+            switch_threshold=SWITCH_THRESHOLD,
+        )
 
-    def analyze(self) -> None:
+    # ── Один цикл ──────────────────────────────────────────────────────────
+
+    def tick(self) -> None:
+        """
+        Один цикл главного контроллера.
+        Большинство работы уже сделано агентами — здесь только действия.
+        """
         now = datetime.now()
+        bus = self.swarm.bus
+
         log.info("━" * 66)
-        log.info(f"  AI Mining Switcher v3.0  |  {now.strftime('%Y-%m-%d %H:%M:%S')}")
+        log.info(f"  Switcher v4.0  |  {now.strftime('%Y-%m-%d %H:%M:%S')}  "
+                 f"|  интервал {self.current_interval // 60}м")
         log.info("━" * 66)
 
-        # 1. Данные рынка
-        log.info("Получаю рыночные данные...")
-        prices   = get_coin_prices()
-        wt_coins = get_whattomine_coins()
-        mo_algo  = get_moneroocean_algo()
+        # ── 1. Свежесть данных агентов ─────────────────────────────────
+        bus_ages = bus.status_report()
+        log.info("AgentBus: " + "  ".join(f"{k}={v}" for k, v in bus_ages.items()))
 
-        if not prices:
-            log.warning("Нет данных о ценах — пропускаю цикл")
-            return
-
-        xmr_price = prices.get("monero", 0)
-        btc_price = prices.get("bitcoin", 0)
-        log.info(f"Цены:  XMR=${xmr_price:.2f}  BTC=${btc_price:,.0f}")
-
-        # 2. CPU статистика + аномалия
+        # ── 2. CPU мониторинг ──────────────────────────────────────────
         cpu_stats = get_xmrig_stats()
-        cpu_usd   = get_moneroocean_profit_xmr(WALLET) * xmr_price
-        cpu_elec  = calc_electricity_cost(include_gpu=False)
-        cpu_net   = max(0.0, cpu_usd - cpu_elec)
-        hr_str    = fmt_hr(cpu_stats.hashrate_h) if not cpu_stats.error else cpu_stats.error
+        prices    = bus.get("prices", {})
+        xmr_price = prices.get("monero", 0)
+        mo_algo   = bus.get("mo_algo", "rx/0")
 
-        log.info(f"CPU  →  MoneroOcean  |  алго: {mo_algo}  |  {hr_str}  |  ~${cpu_net:.5f}/день")
+        cpu_usd  = get_moneroocean_profit_xmr(WALLET) * xmr_price
+        cpu_net  = max(0.0, cpu_usd - calc_electricity_cost(include_gpu=False))
+        hr_str   = fmt_hr(cpu_stats.hashrate_h) if not cpu_stats.error else cpu_stats.error
 
-        # Аномалия CPU хешрейта
+        log.info(f"CPU  →  MoneroOcean  |  алго: {mo_algo}  |  {hr_str}  "
+                 f"|  ~${cpu_net:.5f}/день")
+
+        # Аномалия CPU
         if cpu_stats.hashrate_h > 0:
             self.state.cpu_hr_history.append(cpu_stats.hashrate_h)
             self.state.cpu_hr_history = self.state.cpu_hr_history[-48:]
@@ -494,192 +310,203 @@ class AISwitcher:
                 a = self.ml.detect_miner_anomaly(
                     cpu_stats.hashrate_h, self.state.cpu_hr_history[:-1])
                 if a.is_anomaly:
-                    log.warning(f"⚠ АНОМАЛИЯ CPU: хешрейт -{a.drop_pct:.1f}%  "
+                    log.warning(f"⚠ АНОМАЛИЯ CPU: -{a.drop_pct:.1f}%  "
                                 f"(ожидалось {fmt_hr(a.expected_hr)}, Z={a.z_score:.1f}σ)")
-                    push_event("anomaly",
-                               f"CPU хешрейт упал на {a.drop_pct:.1f}%",
+                    push_event("anomaly", f"CPU хешрейт упал на {a.drop_pct:.1f}%",
                                {"drop_pct": a.drop_pct, "z_score": a.z_score})
 
-        # 3. GPU анализ
+        # ── 3. GPU — читаем рекомендацию от Agent5 ─────────────────────
         if GPU_TYPE != "none":
-            self._handle_gpu(wt_coins, prices, cpu_net)
+            self._apply_recommendation(bus)
 
-        # 4. Адаптивный интервал
+        # ── 4. Обновляем историю CPU ───────────────────────────────────
+        add_to_history(self.state.history, "__cpu__", ProfitRecord(
+            timestamp=now.isoformat(), usd_gross=cpu_usd,
+            usd_net=cpu_net, btc_revenue=0.0))
+
+        # ── 5. Обновляем историю GPU из данных Agent4 ──────────────────
+        ranked: list[dict] = bus.get("ranked_coins", [])
+        for coin_data in ranked:
+            add_to_history(self.state.history, coin_data["name"], ProfitRecord(
+                timestamp=now.isoformat(),
+                usd_gross=coin_data["usd_gross"],
+                usd_net=coin_data["usd_net"],
+                btc_revenue=0.0,
+            ))
+
+        # ── 6. Адаптивный интервал (из волатильности шины) ─────────────
         all_values: dict[str, list[float]] = {}
         for k, v in self.state.history.items():
             if k != "__cpu__" and v:
                 all_values[k] = [r["usd_net"] for r in v]
         new_interval = self.ml.get_adaptive_interval(all_values)
         if new_interval != self.current_interval:
-            log.info(f"Адаптивный интервал: {self.current_interval//60} мин "
-                     f"→ {new_interval//60} мин")
+            log.info(f"Адаптивный интервал: {self.current_interval // 60}м "
+                     f"→ {new_interval // 60}м")
             self.current_interval = new_interval
 
-        # 5. Корреляции (раз в 3 цикла при достаточной истории)
-        total_pts = sum(len(v) for v in all_values.values())
-        if total_pts > 20 and self.state.total_switches % 3 == 0:
-            corrs = self.ml.get_correlations(all_values)
-            if corrs:
-                log.info("Корреляции монет:")
-                for c in corrs[:3]:
-                    log.info(f"  {c.coin_a} ↔ {c.coin_b}: r={c.correlation:+.2f}")
-
-        # 6. CPU история
-        add_to_history(self.state.history, "__cpu__", ProfitRecord(
-            timestamp=now.isoformat(), usd_gross=cpu_usd,
-            usd_net=cpu_net, btc_revenue=0.0))
-
-        # 7. Ежедневный отчёт в 09:00
+        # ── 7. Ежедневный отчёт в 09:00 ───────────────────────────────
         today = str(date.today())
         if self.state.last_daily_report != today and now.hour >= 9:
             self._daily_report(cpu_net, prices)
             self.state.last_daily_report = today
 
-        log.info(f"Следующий анализ через {self.current_interval // 60} мин")
+        # ── 8. Статус агентов ──────────────────────────────────────────
+        swarm_status = self.swarm.status()
+        for name, info in swarm_status["agents"].items():
+            status_str = "✓" if info["alive"] else "✗ DEAD"
+            log.debug(f"  Agent [{name}]: {status_str}  "
+                      f"cycles={info['cycles']}  errors={info['errors']}")
+
+        log.info(f"Следующий цикл через {self.current_interval // 60} мин")
         save_state(self.state)
 
-    # ── GPU анализ и переключение ──────────────────────────────────────────
+    # ── Применение рекомендации от Agent5 ─────────────────────────────────
 
-    def _handle_gpu(self, wt_coins: dict, prices: dict[str, float],
-                    cpu_net: float) -> None:
-
-        # Pool optimizer: тестируем пулы периодически
-        if self.pool_opt.should_retest():
-            log.info("Pool Optimizer: запускаю тест латентности...")
-            self.pool_opt.run_full_test(list(GPU_COINS.keys()))
-            log.info("Pool Optimizer: отчёт\n" + self.pool_opt.latency_report())
-
-        # GPU статистика + аномалия
-        gpu_stats = get_lolminer_stats()
-        hr_str    = fmt_hr(gpu_stats.hashrate_h) if not gpu_stats.error else gpu_stats.error
-        log.info(f"GPU  →  {GPU_TYPE.upper()}  |  {hr_str}")
-
-        if gpu_stats.hashrate_h > 0:
-            self.state.gpu_hr_history.append(gpu_stats.hashrate_h)
-            self.state.gpu_hr_history = self.state.gpu_hr_history[-48:]
-            if len(self.state.gpu_hr_history) > 5:
-                a = self.ml.detect_miner_anomaly(
-                    gpu_stats.hashrate_h, self.state.gpu_hr_history[:-1])
-                if a.is_anomaly:
-                    log.warning(f"⚠ АНОМАЛИЯ GPU: хешрейт -{a.drop_pct:.1f}%  "
-                                f"(Z={a.z_score:.1f}σ)")
-                    push_event("anomaly",
-                               f"GPU хешрейт упал на {a.drop_pct:.1f}%",
-                               {"drop_pct": a.drop_pct, "z_score": a.z_score})
-
-        # ML-enhanced анализ монет
-        ranked = analyze_gpu_coins_v3(
-            wt_coins, prices, self.state.history, self.ml, self.pool_opt)
-
-        if not ranked:
-            log.warning("GPU: нет данных WhatToMine")
+    def _apply_recommendation(self, bus: object) -> None:
+        from agents import AgentBus
+        if not isinstance(bus, AgentBus):
             return
 
-        # Таблица
+        rec: Optional[Recommendation] = bus.get("recommendation")
+        ranked: list[dict] = bus.get("ranked_coins", [])
+
+        if not ranked:
+            log.info("GPU: агент ProfitCalc ещё не вычислил скоры — ожидаю...")
+            return
+
+        # Показываем топ монет
         log.info("  ┌──────────────────────────────────────────────────────────────────┐")
-        log.info("  │  Монета              Net/д    Прогноз 2ч     Тренд  Стаб  Балл  │")
+        log.info("  │  Монета              Net/д     Прогноз 2ч     Тренд   Балл ML   │")
         log.info("  ├──────────────────────────────────────────────────────────────────┤")
-        for i, c in enumerate(ranked[:7]):
+        for i, c in enumerate(ranked[:6]):
             mark   = "◀" if i == 0 else " "
-            accel  = "⚡" if c.momentum_accel else " "
+            accel  = "⚡" if c.get("momentum_accel") else " "
+            p_dir  = {"up": "↑", "down": "↓", "stable": "→"}.get(
+                c.get("pred_direction", "stable"), "→")
+            p_conf = c.get("pred_confidence", 0)
+            pred_s = (f"{p_dir}${c.get('pred_usd_2h', 0):.5f}(c={p_conf:.2f})"
+                      if p_conf > 0.3 else "нет прогноза     ")
             log.info(
-                f"  │{mark} {c.name:<20} ${c.usd_net:.5f}  "
-                f"{fmt_pred(c):<22}  {fmt_trend(c.trend_pct):<8}  "
-                f"{c.stability_score:.2f}  {c.final_score:.6f} {accel}│"
+                f"  │{mark} {c['name']:<20} ${c['usd_net']:.5f}  "
+                f"{pred_s:<22}  "
+                f"{c.get('trend_pct', 0):+.1f}%   "
+                f"{c['final_score']:.6f}{accel}│"
             )
         log.info("  └──────────────────────────────────────────────────────────────────┘")
 
-        # Efficiency ranking
-        coins_net = {c.name: c.usd_net for c in ranked if c.usd_net > 0}
-        eff_rank  = self.ml.rank_by_efficiency(coins_net, POWER_GPU_WATTS)
-        if eff_rank:
-            top_eff = eff_rank[0]
-            log.info(f"Эффективность: лучший USD/Ватт → {top_eff.coin} "
-                     f"(${top_eff.usd_per_watt_day:.6f}/кВт·ч·день)")
+        # Эффективность v2
+        eff_top: Optional[str] = bus.get("efficiency_top")
+        if eff_top:
+            eff_c = next((c for c in ranked if c["name"] == eff_top), None)
+            if eff_c:
+                log.info(f"Эффективность v2 (USD/Ватт+маржа): "
+                         f"{eff_top} ${eff_c.get('usd_per_watt', 0):.5f}/Ватт·день")
 
-        # Обновляем историю
-        for c in ranked:
-            add_to_history(self.state.history, c.name, ProfitRecord(
-                timestamp=datetime.now().isoformat(),
-                usd_gross=c.usd_gross, usd_net=c.usd_net, btc_revenue=0.0))
+        # Сетевые алерты от Agent2
+        diff_alerts: list[str] = bus.get("diff_alerts", [])
+        if diff_alerts:
+            log.info(f"Сеть: {'; '.join(diff_alerts[:3])}")
 
-        # AI инсайты для топ-3 монет
-        log.info("AI инсайты:")
-        for c in ranked[:3]:
-            values = [r["usd_net"] for r in self.state.history.get(c.name, [])]
-            self.ml.log_insights(c.name, values, CHECK_INTERVAL)
+        # Решение от Agent5
+        if rec is None:
+            log.info("GPU: Agent5 (DecisionMaker) ещё формирует первую рекомендацию...")
+            # Fallback: используем первую монету из ranked
+            if ranked and self.state.current_gpu_coin is None:
+                self._switch_gpu(ranked[0], "инициализация (прямая)")
+            return
 
-        best = ranked[0]
+        rec_age = time.time() - rec.timestamp
+        log.info(
+            f"Рекомендация Agent5: {'SWITCH→'+rec.target_coin if rec.should_switch else 'HOLD'} "
+            f"| conf={rec.confidence:.2f} urgency={rec.urgency} "
+            f"| {rec.improvement_pct:+.1f}% "
+            f"| {rec_age:.0f}с назад"
+        )
+        if rec.reasons:
+            log.info(f"  Обоснование: {'; '.join(rec.reasons[:3])}")
 
-        # Решение
-        if self.state.current_gpu_coin is None:
-            self._switch_gpu(best, "инициализация")
-
-        elif best.name != self.state.current_gpu_coin:
-            improvement = 0.0
-            if self.state.current_gpu_score > 0:
-                improvement = ((best.final_score - self.state.current_gpu_score)
-                               / self.state.current_gpu_score)
-
-            if improvement >= SWITCH_THRESHOLD:
-                self._switch_gpu(best, f"+{improvement*100:.1f}% балл ML")
+        # Применяем рекомендацию
+        if rec.should_switch:
+            target = next((c for c in ranked if c["name"] == rec.target_coin), None)
+            if target:
+                reason = f"Agent5: {'; '.join(rec.reasons[:2])}"
+                self._switch_gpu(target, reason)
             else:
-                log.info(
-                    f"РЕШЕНИЕ: остаёмся на {self.state.current_gpu_coin}  "
-                    f"(разница +{improvement*100:.1f}%, порог {SWITCH_THRESHOLD*100:.0f}%)"
-                )
+                log.warning(f"  Монета {rec.target_coin} не найдена в ranked_coins")
         else:
-            self.state.current_gpu_score = best.final_score
-            log.info(f"РЕШЕНИЕ: {best.name} по-прежнему лидер  |  "
-                     f"${best.usd_net:.5f}/день  прогноз: {fmt_pred(best)}")
+            # Обновляем score текущей монеты
+            cur = next((c for c in ranked if c["name"] == self.state.current_gpu_coin), None)
+            if cur:
+                self.state.current_gpu_score = cur["final_score"]
+            if self.state.current_gpu_coin:
+                cur_net = next((c["usd_net"] for c in ranked
+                                if c["name"] == self.state.current_gpu_coin), 0.0)
+                log.info(f"РЕШЕНИЕ: продолжаем {self.state.current_gpu_coin} "
+                         f"| ${cur_net:.5f}/день")
 
-        gpu_net   = ranked[0].usd_net if ranked else 0.0
-        total_net = cpu_net + gpu_net
-        log.info(f"Суммарный чистый доход: ~${total_net:.5f}/день")
-
-    def _switch_gpu(self, coin: CoinAnalysis, reason: str) -> None:
+    def _switch_gpu(self, coin_data: dict, reason: str) -> None:
         old = self.state.current_gpu_coin or "—"
-        log.info(f"ПЕРЕКЛЮЧЕНИЕ: {old} → {coin.name}  ({reason})")
+        coin_name = coin_data["name"]
+        log.info(f"ПЕРЕКЛЮЧЕНИЕ: {old} → {coin_name}  ({reason})")
 
-        pool_str = self.pool_opt.get_pool_string(coin.name)
-        write_gpu_config(coin.name, GPU_COINS[coin.name], pool_str)
+        # Получаем лучший пул от Agent3
+        pool_data: dict = self.swarm.bus.get("pool_data") or {}
+        pool_info = pool_data.get(coin_name, {})
+        pool_str  = pool_info.get("pool_str") or self.pool_opt.get_pool_string(coin_name)
+        pool_name = pool_info.get("name", "default")
+        log.info(f"  Пул: {pool_name} ({pool_str})")
+
+        coin_cfg = GPU_COINS.get(coin_name, {"algo": coin_data.get("algo", "AUTO")})
+        write_gpu_config(coin_name, coin_cfg, pool_str)
 
         container = NVIDIA_CONTAINER if GPU_TYPE == "nvidia" else AMD_CONTAINER
         restart_container(container)
 
-        self.state.current_gpu_coin  = coin.name
-        self.state.current_gpu_score = coin.final_score
+        self.state.current_gpu_coin  = coin_name
+        self.state.current_gpu_score = coin_data.get("final_score", 0.0)
         self.state.total_switches   += 1
 
-        push_event("switch", f"GPU: {old} → {coin.name} ({reason})", {
-            "from_coin": old, "to_coin": coin.name, "reason": reason,
-            "usd_net_day": round(coin.usd_net, 6), "algo": coin.algo,
-            "pool": pool_str, "pred_2h": round(coin.predicted_usd_2h, 6),
+        push_event("switch", f"GPU: {old} → {coin_name} ({reason})", {
+            "from_coin": old, "to_coin": coin_name, "reason": reason,
+            "usd_net_day": round(coin_data.get("usd_net", 0), 6),
+            "algo": coin_cfg.get("algo", ""),
+            "pool": pool_str,
+            "pred_2h": round(coin_data.get("pred_usd_2h", 0), 6),
+            "version": "v4.0",
         })
 
     # ── Ежедневный отчёт ────────────────────────────────────────────────────
 
-    def _daily_report(self, cpu_net: float, prices: dict[str, float]) -> None:
+    def _daily_report(self, cpu_net: float, prices: dict) -> None:
+        swarm_st = self.swarm.status()
         log.info("=" * 66)
-        log.info("  ЕЖЕДНЕВНЫЙ ОТЧЁТ AI Switcher v3.0")
+        log.info("  ЕЖЕДНЕВНЫЙ ОТЧЁТ  AI Switcher v4.0 (AgentSwarm)")
         log.info("=" * 66)
         log.info(f"  Кошелёк:          {WALLET[:12]}...{WALLET[-6:]}")
         log.info(f"  Запущен:          {self.state.start_time[:19]}")
         log.info(f"  Переключений GPU: {self.state.total_switches}")
-        log.info(f"  CPU (net):        ~${cpu_net:.5f}/день")
+        log.info(f"  CPU доход (net):  ~${cpu_net:.5f}/день")
         if self.state.current_gpu_coin:
-            log.info(f"  GPU монета:       {self.state.current_gpu_coin}")
+            ranked = self.swarm.bus.get("ranked_coins", [])
+            cur = next((c for c in ranked if c["name"] == self.state.current_gpu_coin), {})
+            gpu_net = cur.get("usd_net", 0)
+            log.info(f"  GPU монета:       {self.state.current_gpu_coin}  "
+                     f"~${gpu_net:.5f}/день")
         log.info(f"  XMR:  ${prices.get('monero', 0):.2f}  "
                  f"BTC: ${prices.get('bitcoin', 0):,.0f}")
         log.info(f"  Электричество:    ${calc_electricity_cost(GPU_TYPE != 'none'):.4f}/день")
         log.info(f"  Интервал:         {self.current_interval // 60} мин (адаптивный)")
+        log.info("  Агенты:")
+        for name, info in swarm_st["agents"].items():
+            log.info(f"    {name:<20} cycles={info['cycles']}  errors={info['errors']}")
         log.info("=" * 66)
 
-        push_event("daily_report", "Ежедневный отчёт v3.0", {
-            "cpu_net_day": round(cpu_net, 6),
-            "gpu_coin":    self.state.current_gpu_coin,
-            "switches":    self.state.total_switches,
-            "xmr_price":   prices.get("monero", 0),
+        push_event("daily_report", "Ежедневный отчёт v4.0 (AgentSwarm)", {
+            "cpu_net_day":  round(cpu_net, 6),
+            "gpu_coin":     self.state.current_gpu_coin,
+            "switches":     self.state.total_switches,
+            "xmr_price":    prices.get("monero", 0),
             "interval_min": self.current_interval // 60,
         })
 
@@ -687,41 +514,51 @@ class AISwitcher:
 
     def run(self) -> None:
         log.info("=" * 66)
-        log.info("  AI Mining Profit Switcher  v3.0  (ML Edition)")
+        log.info("  AI Mining Switcher  v4.0  —  AgentSwarm Edition")
         log.info("=" * 66)
-        log.info(f"  Кошелёк:    {WALLET[:10]}...{WALLET[-6:] if len(WALLET) > 16 else WALLET}")
-        log.info(f"  GPU тип:    {GPU_TYPE}")
-        log.info(f"  Интервал:   {CHECK_INTERVAL // 60} мин (адаптивный: 10–60 мин)")
-        log.info(f"  Порог:      {SWITCH_THRESHOLD * 100:.0f}% для переключения")
-        log.info(f"  Электр.:    ${ELECTRICITY_KWH_PRICE}/кВт·ч  "
+        log.info(f"  Кошелёк:   {WALLET[:10]}...{WALLET[-6:] if len(WALLET) > 16 else WALLET}")
+        log.info(f"  GPU тип:   {GPU_TYPE}")
+        log.info(f"  Интервал:  {CHECK_INTERVAL // 60} мин адаптивный (10–60 мин)")
+        log.info(f"  Порог:     {SWITCH_THRESHOLD * 100:.0f}% для переключения")
+        log.info(f"  Электр.:   ${ELECTRICITY_KWH_PRICE}/кВт·ч  "
                  f"CPU={POWER_CPU_WATTS}Вт  GPU={POWER_GPU_WATTS}Вт")
-        log.info("  ML модули:  LinearPredictor + MomentumAnalyzer + "
-                 "VolatilityEngine + AnomalyDetector")
         log.info("=" * 66)
 
         if not WALLET:
             log.error("WALLET не задан!")
             raise SystemExit(1)
 
-        push_event("start", "AI Switcher v3.0 (ML Edition) запущен",
-                   {"gpu_type": GPU_TYPE, "version": "3.0"})
+        # Запускаем 5 агентов в фоне
+        self.swarm.start()
 
-        log.info("Пауза 30с — ожидаю запуска майнеров...")
-        time.sleep(30)
+        push_event("start", "AI Switcher v4.0 (AgentSwarm) запущен",
+                   {"gpu_type": GPU_TYPE, "version": "4.0", "agents": 5})
+
+        # Ждём первых данных от MarketOracle (Agent1)
+        log.info("Ожидаю первых данных от MarketOracle (Agent1)...")
+        if not self.swarm.wait_for_first_data(timeout=90.0):
+            log.warning("MarketOracle не ответил за 90с — продолжаю без начальных данных")
+
+        # Дополнительная пауза для Agent4/5 (им нужны данные от Agent1)
+        log.info("Пауза 15с — агенты вычисляют первые скоры...")
+        import time as _time
+        _time.sleep(15)
 
         while True:
             try:
-                self.analyze()
+                self.tick()
             except KeyboardInterrupt:
-                log.info("Остановка")
+                log.info("Остановка (Ctrl+C)")
+                self.swarm.stop()
                 break
-            except Exception as e:
-                log.error(f"Ошибка цикла: {e}", exc_info=True)
-                push_event("error", f"Ошибка: {e}")
+            except Exception as exc:
+                log.error(f"Ошибка tick: {exc}", exc_info=True)
+                push_event("error", f"Ошибка: {exc}")
+
             time.sleep(self.current_interval)
 
 
 # ─── Точка входа ─────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    AISwitcher().run()
+    MiningController().run()

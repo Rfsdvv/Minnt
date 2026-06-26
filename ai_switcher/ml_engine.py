@@ -342,34 +342,63 @@ class EfficiencyRanker:
     монета с чуть меньшей прибылью но меньшим потреблением
     может оказаться выгоднее.
 
-    Формула: score = usd_net / sqrt(watts) — штраф на мощность нелинейный
-    (квадратный корень), чтобы не чрезмерно занижать высокопроизводительные GPU.
+    Формула v2 (улучшенная):
+      Учитываем три фактора:
+        1. USD/Ватт·день      — базовая производительность
+        2. Маржа прибыли       — (net / gross), что остаётся после электричества
+        3. Штраф энергоёмкости — чем больше доля электричества в gross, тем хуже
+
+      Итог: efficiency_index = usd_per_watt × (1 + margin) × (1 - elec_ratio)
+      Монета с net=$0.01/д при 200Вт лучше монеты с net=$0.01/д при 300Вт.
+      Монета с маржой 80% лучше монеты с маржой 20% при той же net прибыли.
     """
 
     def rank(self,
-             coins: dict[str, float],   # coin_name → usd_net
-             watts: float) -> list[EfficiencyResult]:
+             coins: dict[str, float],          # coin_name → usd_net
+             watts: float,
+             coins_gross: Optional[dict[str, float]] = None,   # coin_name → usd_gross
+             elec_kwh_price: float = 0.10) -> list[EfficiencyResult]:
         """
-        Ранжирует монеты по эффективности.
+        Ранжирует монеты по улучшенной формуле эффективности v2.
 
         Args:
-            coins: словарь {монета: USD/день чистая прибыль}
-            watts: потребление GPU в Ваттах
+            coins:          {монета: USD/день чистая прибыль (net)}
+            watts:          потребление GPU в Ваттах
+            coins_gross:    {монета: USD/день валовая прибыль} (опционально)
+            elec_kwh_price: цена кВт·ч в USD (для расчёта электричества)
 
         Returns:
             Список EfficiencyResult от лучшего к худшему.
         """
+        elec_cost_day = (watts / 1000.0) * 24.0 * elec_kwh_price
+
         results = []
         for coin, usd_net in coins.items():
+            # Валовая прибыль: берём из coins_gross или вычисляем
+            usd_gross = (coins_gross or {}).get(coin, usd_net + elec_cost_day)
+            if usd_gross <= 0:
+                usd_gross = max(usd_net, 0.0001)
+
+            # 1. Базовый USD/Ватт (мUSD для читаемости)
+            usd_per_watt = usd_net / watts * 1000.0 if watts > 0 else 0.0
+
+            # 2. Маржа прибыли: 0–1 (1 = всё идёт нам, 0 = нет прибыли)
+            margin = max(0.0, min(1.0, usd_net / usd_gross))
+
+            # 3. Доля электричества в gross: чем меньше — тем лучше
+            elec_ratio = max(0.0, min(1.0, elec_cost_day / usd_gross))
+
+            # Итоговый индекс эффективности
+            efficiency_index = usd_per_watt * (1.0 + margin) * (1.0 - elec_ratio * 0.5)
+
             results.append(EfficiencyResult(
                 coin=coin,
-                usd_per_watt_day=round(usd_net / watts * 1000 if watts > 0 else 0, 6),
+                usd_per_watt_day=round(efficiency_index, 6),
                 usd_net=usd_net,
                 watts=watts,
                 rank=0,
             ))
 
-        # Сортируем по USD/Вт
         results.sort(key=lambda r: r.usd_per_watt_day, reverse=True)
         for i, r in enumerate(results):
             r.rank = i + 1
@@ -526,9 +555,11 @@ class MLEngine:
 
     def rank_by_efficiency(self,
                            coins_net: dict[str, float],
-                           gpu_watts: float) -> list[EfficiencyResult]:
-        """Ранжирует монеты по эффективности (USD/Ватт)."""
-        return self.efficiency.rank(coins_net, gpu_watts)
+                           gpu_watts: float,
+                           coins_gross: Optional[dict[str, float]] = None,
+                           elec_kwh_price: float = 0.10) -> list[EfficiencyResult]:
+        """Ранжирует монеты по улучшенной эффективности v2 (USD/Ватт + маржа + электр.)."""
+        return self.efficiency.rank(coins_net, gpu_watts, coins_gross, elec_kwh_price)
 
     def get_correlations(self,
                          histories: dict[str, list[float]]) -> list[CorrelationResult]:
