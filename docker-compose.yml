@@ -1,33 +1,38 @@
 version: '3.8'
 
 # ============================================================
-#  Base: CPU майнер + AI profit switcher
-#  Запуск: docker compose up -d
+#  Mining Auto-Setup v2.0
+#  Сервисы:
+#    ai-switcher   — AI мозг, переключает монеты каждые 30 мин
+#    xmrig-cpu     — CPU майнер (XMRig, MoneroOcean)
+#    telegram-bot  — уведомления в Telegram
+#    dashboard     — веб-мониторинг на :8080
+#
 #  С NVIDIA: docker compose -f docker-compose.yml -f docker-compose.nvidia.yml up -d
 #  С AMD:    docker compose -f docker-compose.yml -f docker-compose.amd.yml up -d
 # ============================================================
 
 services:
 
-  # ----------------------------------------------------------
-  # AI Profit Switcher — мозг системы
-  # Мониторит прибыльность каждые 30 мин, переключает пул/алго
-  # ----------------------------------------------------------
+  # ─── AI Profit Switcher ────────────────────────────────────
   ai-switcher:
     build:
       context: ./ai_switcher
-      dockerfile: Dockerfile
     container_name: mining-ai-switcher
     restart: unless-stopped
     environment:
       - WALLET=${WALLET}
       - WORKER=${WORKER:-worker1}
-      - CHECK_INTERVAL=${CHECK_INTERVAL:-1800}
-      - DEFAULT_POOL=${DEFAULT_POOL:-moneroocean}
       - GPU_TYPE=${GPU_TYPE:-none}
+      - CHECK_INTERVAL=${CHECK_INTERVAL:-1800}
+      - SWITCH_THRESHOLD=${SWITCH_THRESHOLD:-0.05}
+      - POWER_CPU_WATTS=${POWER_CPU_WATTS:-65}
+      - POWER_GPU_WATTS=${POWER_GPU_WATTS:-150}
+      - ELECTRICITY_KWH_PRICE=${ELECTRICITY_KWH_PRICE:-0.10}
+      - CONFIG_DIR=/config
     volumes:
-      # Shared config — switcher пишет, майнеры читают
       - mining-config:/config
+      - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - mining-net
     logging:
@@ -36,22 +41,20 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # ----------------------------------------------------------
-  # CPU Miner — XMRig
-  # Пул: MoneroOcean (автопереключение алгоритма на стороне пула)
-  # ----------------------------------------------------------
+  # ─── CPU Miner (XMRig) ────────────────────────────────────
   xmrig-cpu:
     build:
       context: ./miners/xmrig
-      dockerfile: Dockerfile
     container_name: mining-cpu
     restart: unless-stopped
-    privileged: true        # нужно для hugepages (ускоряет RandomX ~30%)
+    privileged: true
     environment:
       - WALLET=${WALLET}
       - WORKER=${WORKER:-worker1}
     volumes:
       - mining-config:/config
+    ports:
+      - "13337:13337"    # XMRig API (для dashboard и monitor.sh)
     networks:
       - mining-net
     depends_on:
@@ -61,6 +64,52 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  # ─── Telegram Bot ──────────────────────────────────────────
+  telegram-bot:
+    build:
+      context: ./telegram_bot
+    container_name: mining-telegram
+    restart: unless-stopped
+    environment:
+      - TELEGRAM_TOKEN=${TELEGRAM_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - TELEGRAM_POLL_SEC=${TELEGRAM_POLL_SEC:-30}
+      - CONFIG_DIR=/config
+    volumes:
+      - mining-config:/config
+    networks:
+      - mining-net
+    depends_on:
+      - ai-switcher
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # ─── Web Dashboard ─────────────────────────────────────────
+  dashboard:
+    build:
+      context: ./dashboard
+    container_name: mining-dashboard
+    restart: unless-stopped
+    environment:
+      - GPU_TYPE=${GPU_TYPE:-none}
+      - CONFIG_DIR=/config
+    volumes:
+      - mining-config:/config
+    ports:
+      - "8080:8080"      # http://YOUR_IP:8080
+    networks:
+      - mining-net
+    depends_on:
+      - ai-switcher
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
 
 networks:
   mining-net:

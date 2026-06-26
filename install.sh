@@ -135,17 +135,30 @@ get_wallet() {
 # 5. Создание .env файла
 # -----------------------------------------------------------
 create_env() {
+    echo ""
+    echo -e "  ${BOLD}Telegram уведомления (необязательно, Enter — пропустить):${NC}"
+    echo "  Создайте бота у @BotFather → получите TOKEN"
+    read -rp "  Telegram Token: " TG_TOKEN
+    read -rp "  Telegram Chat ID: " TG_CHAT_ID
+
     cat > "$SCRIPT_DIR/.env" << EOF
 # Автосгенерировано install.sh
 WALLET=$WALLET
 WORKER=$WORKER
 GPU_TYPE=$GPU_TYPE
 
-# Интервал проверки прибыльности (секунды)
+# AI Switcher
 CHECK_INTERVAL=1800
+SWITCH_THRESHOLD=0.05
 
-# Пул по умолчанию (moneroocean/nicehash)
-DEFAULT_POOL=moneroocean
+# Электричество (настройте под ваши тарифы)
+POWER_CPU_WATTS=65
+POWER_GPU_WATTS=150
+ELECTRICITY_KWH_PRICE=0.10
+
+# Telegram (оставьте пустым если не нужно)
+TELEGRAM_TOKEN=$TG_TOKEN
+TELEGRAM_CHAT_ID=$TG_CHAT_ID
 EOF
     log_ok "Конфигурация сохранена в .env"
 }
@@ -179,6 +192,8 @@ start_mining() {
     echo -e "  ${GREEN}${BOLD}  Майнинг запущен!${NC}"
     echo -e "  ${GREEN}${BOLD}══════════════════════════════════════${NC}"
     echo ""
+    HOST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+
     echo -e "  Логи AI-switcher:  ${BOLD}docker logs -f mining-ai-switcher${NC}"
     echo -e "  Логи CPU майнера:  ${BOLD}docker logs -f mining-cpu${NC}"
     if [[ "$GPU_TYPE" == "nvidia" ]]; then
@@ -188,9 +203,11 @@ start_mining() {
     fi
     echo ""
     echo -e "  Остановить всё:    ${BOLD}docker compose down${NC}"
-    echo -e "  Статус:            ${BOLD}docker compose ps${NC}"
+    echo -e "  Быстрый статус:    ${BOLD}bash monitor.sh${NC}"
+    echo -e "  Обновить:          ${BOLD}sudo bash update.sh${NC}"
     echo ""
-    echo -e "  ${CYAN}Мониторинг: https://moneroocean.stream/#/dashboard?addr=$WALLET${NC}"
+    echo -e "  ${CYAN}${BOLD}Веб-Dashboard:${NC}  ${CYAN}http://${HOST_IP:-localhost}:8080${NC}"
+    echo -e "  ${CYAN}Pool Monitor:${NC}   ${CYAN}https://moneroocean.stream/#/dashboard?addr=$WALLET${NC}"
     echo ""
 }
 

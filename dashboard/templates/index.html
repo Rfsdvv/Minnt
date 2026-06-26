@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="60">
+<title>Mining Dashboard</title>
+<style>
+  :root {
+    --bg: #0f1117; --card: #1a1d2e; --border: #2a2d3e;
+    --green: #00d4aa; --red: #ff4757; --yellow: #ffa502;
+    --blue: #3742fa; --text: #e0e0e0; --muted: #8888aa;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: 'Segoe UI', monospace; }
+  .header { background: var(--card); border-bottom: 1px solid var(--border);
+            padding: 16px 24px; display: flex; align-items: center; gap: 16px; }
+  .header h1 { font-size: 1.3rem; color: var(--green); }
+  .header .ts { margin-left: auto; color: var(--muted); font-size: 0.85rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+          gap: 16px; padding: 20px 24px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+          padding: 18px; }
+  .card h2 { font-size: 0.8rem; color: var(--muted); text-transform: uppercase;
+             letter-spacing: 1px; margin-bottom: 12px; }
+  .stat { display: flex; justify-content: space-between; align-items: center;
+          margin: 8px 0; }
+  .stat .label { color: var(--muted); font-size: 0.88rem; }
+  .stat .value { font-size: 0.95rem; font-weight: 600; }
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 20px;
+           font-size: 0.78rem; font-weight: 600; }
+  .badge.on  { background: rgba(0,212,170,0.15); color: var(--green); }
+  .badge.off { background: rgba(255,71,87,0.15);  color: var(--red); }
+  .coin-big { font-size: 1.6rem; font-weight: 700; color: var(--green); margin: 6px 0; }
+  .algo     { font-size: 0.85rem; color: var(--muted); }
+  .events   { padding: 0 24px 24px; }
+  .events h2 { font-size: 0.8rem; color: var(--muted); text-transform: uppercase;
+               letter-spacing: 1px; margin-bottom: 12px; }
+  .event-row { display: flex; gap: 12px; align-items: flex-start;
+               padding: 8px 0; border-bottom: 1px solid var(--border);
+               font-size: 0.85rem; }
+  .event-row:last-child { border-bottom: none; }
+  .ev-time  { color: var(--muted); white-space: nowrap; min-width: 130px; }
+  .ev-icon  { min-width: 20px; text-align: center; }
+  .ev-msg   { color: var(--text); }
+  .chart-wrap { padding: 0 24px 24px; }
+  .chart-wrap h2 { font-size: 0.8rem; color: var(--muted); text-transform: uppercase;
+                   letter-spacing: 1px; margin-bottom: 12px; }
+  .bar-chart { display: flex; align-items: flex-end; gap: 3px; height: 80px;
+               background: var(--card); border-radius: 8px; padding: 8px;
+               border: 1px solid var(--border); }
+  .bar { flex: 1; background: var(--green); border-radius: 3px 3px 0 0;
+         min-height: 2px; opacity: 0.8; transition: opacity .2s; }
+  .bar:hover { opacity: 1; }
+  .switch-count { font-size: 2rem; font-weight: 700; color: var(--yellow); }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <span style="font-size:1.5rem">⛏</span>
+  <h1>Mining Dashboard</h1>
+  <span class="ts">Обновлено: {{ now }} (авто каждые 60с)</span>
+</div>
+
+<div class="grid">
+
+  <!-- AI Switcher Status -->
+  <div class="card">
+    <h2>AI Profit Switcher</h2>
+    <div class="stat">
+      <span class="label">Статус</span>
+      <span class="badge on">Активен</span>
+    </div>
+    <div class="coin-big">{{ current_coin }}</div>
+    <div class="algo">Алгоритм: {{ current_algo }}</div>
+    <div class="stat" style="margin-top:12px">
+      <span class="label">Всего переключений</span>
+      <span class="switch-count">{{ switches }}</span>
+    </div>
+    <div class="stat">
+      <span class="label">Запущен</span>
+      <span class="value" style="font-size:0.85rem">{{ started }}</span>
+    </div>
+  </div>
+
+  <!-- CPU Miner -->
+  <div class="card">
+    <h2>CPU Майнер — XMRig</h2>
+    <div class="stat">
+      <span class="label">Статус</span>
+      <span class="badge {{ 'on' if cpu_online else 'off' }}">
+        {{ 'Майнит' if cpu_online else 'Оффлайн' }}
+      </span>
+    </div>
+    <div class="stat">
+      <span class="label">Хешрейт</span>
+      <span class="value" style="color:var(--green)">{{ cpu_hr }}</span>
+    </div>
+    <div class="stat">
+      <span class="label">Шары принято</span>
+      <span class="value" style="color:var(--green)">{{ cpu_accepted }}</span>
+    </div>
+    <div class="stat">
+      <span class="label">Шары отклонено</span>
+      <span class="value" style="color:{{ 'var(--red)' if cpu_rejected > 0 else 'var(--text)' }}">
+        {{ cpu_rejected }}
+      </span>
+    </div>
+    <div class="stat">
+      <span class="label">Время работы</span>
+      <span class="value">{{ cpu_uptime }}</span>
+    </div>
+    <div class="stat">
+      <span class="label">Пул</span>
+      <span class="value" style="font-size:0.82rem">MoneroOcean</span>
+    </div>
+  </div>
+
+  <!-- GPU Miner -->
+  {% if gpu_type != 'none' %}
+  <div class="card">
+    <h2>GPU Майнер — lolMiner ({{ gpu_type | upper }})</h2>
+    <div class="stat">
+      <span class="label">Статус</span>
+      <span class="badge {{ 'on' if gpu_online else 'off' }}">
+        {{ 'Майнит' if gpu_online else 'Оффлайн' }}
+      </span>
+    </div>
+    <div class="stat">
+      <span class="label">Хешрейт</span>
+      <span class="value" style="color:var(--green)">{{ gpu_hr }}</span>
+    </div>
+    <div class="stat">
+      <span class="label">Монета</span>
+      <span class="value">{{ current_coin }}</span>
+    </div>
+    <div class="stat">
+      <span class="label">Шары принято</span>
+      <span class="value" style="color:var(--green)">{{ gpu_accepted }}</span>
+    </div>
+    <div class="stat">
+      <span class="label">Шары отклонено</span>
+      <span class="value" style="color:{{ 'var(--red)' if gpu_rejected > 0 else 'var(--text)' }}">
+        {{ gpu_rejected }}
+      </span>
+    </div>
+    <div class="stat">
+      <span class="label">Время работы</span>
+      <span class="value">{{ gpu_uptime }}</span>
+    </div>
+  </div>
+  {% endif %}
+
+</div>
+
+<!-- Profit Chart -->
+{% if chart_values %}
+<div class="chart-wrap">
+  <h2>Чистая прибыль CPU (USD/день) — последние {{ chart_values | length }} точек</h2>
+  <div class="bar-chart">
+    {% set max_val = chart_values | max %}
+    {% for v in chart_values %}
+      {% set h = ((v / max_val * 100) | int) if max_val > 0 else 2 %}
+      <div class="bar" style="height:{{ [h, 2] | max }}%" title="{{ v }} $/д"></div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+<!-- Events log -->
+<div class="events">
+  <h2>Последние события ({{ events | length }})</h2>
+  {% for ev in events %}
+  <div class="event-row">
+    <span class="ev-time">{{ ev.timestamp[:19].replace('T', ' ') }}</span>
+    <span class="ev-icon">
+      {% if ev.type == 'switch' %}🔄
+      {% elif ev.type == 'daily_report' %}📊
+      {% elif ev.type == 'error' %}❌
+      {% elif ev.type == 'start' %}✅
+      {% else %}ℹ️{% endif %}
+    </span>
+    <span class="ev-msg">{{ ev.message }}</span>
+  </div>
+  {% else %}
+  <div style="color:var(--muted); padding: 12px 0">Событий пока нет</div>
+  {% endfor %}
+</div>
+
+</body>
+</html>
