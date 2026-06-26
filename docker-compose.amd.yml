@@ -1,0 +1,35 @@
+version: '3.8'
+
+# ============================================================
+#  AMD GPU override
+#  Требует: amdgpu / ROCm драйвер на хосте (/dev/kfd должен существовать)
+#  Использование: docker compose -f docker-compose.yml -f docker-compose.amd.yml up -d
+# ============================================================
+
+services:
+
+  lolminer-amd:
+    build:
+      context: ./miners/lolminer
+      dockerfile: Dockerfile
+    container_name: mining-amd
+    restart: unless-stopped
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    environment:
+      - WALLET=${WALLET}
+      - WORKER=${WORKER:-worker1}
+      - GPU_TYPE=amd
+    volumes:
+      - mining-config:/config
+    networks:
+      - mining-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

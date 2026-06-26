@@ -1,0 +1,70 @@
+version: '3.8'
+
+# ============================================================
+#  Base: CPU майнер + AI profit switcher
+#  Запуск: docker compose up -d
+#  С NVIDIA: docker compose -f docker-compose.yml -f docker-compose.nvidia.yml up -d
+#  С AMD:    docker compose -f docker-compose.yml -f docker-compose.amd.yml up -d
+# ============================================================
+
+services:
+
+  # ----------------------------------------------------------
+  # AI Profit Switcher — мозг системы
+  # Мониторит прибыльность каждые 30 мин, переключает пул/алго
+  # ----------------------------------------------------------
+  ai-switcher:
+    build:
+      context: ./ai_switcher
+      dockerfile: Dockerfile
+    container_name: mining-ai-switcher
+    restart: unless-stopped
+    environment:
+      - WALLET=${WALLET}
+      - WORKER=${WORKER:-worker1}
+      - CHECK_INTERVAL=${CHECK_INTERVAL:-1800}
+      - DEFAULT_POOL=${DEFAULT_POOL:-moneroocean}
+      - GPU_TYPE=${GPU_TYPE:-none}
+    volumes:
+      # Shared config — switcher пишет, майнеры читают
+      - mining-config:/config
+    networks:
+      - mining-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ----------------------------------------------------------
+  # CPU Miner — XMRig
+  # Пул: MoneroOcean (автопереключение алгоритма на стороне пула)
+  # ----------------------------------------------------------
+  xmrig-cpu:
+    build:
+      context: ./miners/xmrig
+      dockerfile: Dockerfile
+    container_name: mining-cpu
+    restart: unless-stopped
+    privileged: true        # нужно для hugepages (ускоряет RandomX ~30%)
+    environment:
+      - WALLET=${WALLET}
+      - WORKER=${WORKER:-worker1}
+    volumes:
+      - mining-config:/config
+    networks:
+      - mining-net
+    depends_on:
+      - ai-switcher
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  mining-net:
+    driver: bridge
+
+volumes:
+  mining-config:

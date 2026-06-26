@@ -1,0 +1,36 @@
+version: '3.8'
+
+# ============================================================
+#  NVIDIA GPU override
+#  Требует: nvidia-container-toolkit на хосте
+#  Использование: docker compose -f docker-compose.yml -f docker-compose.nvidia.yml up -d
+# ============================================================
+
+services:
+
+  lolminer-nvidia:
+    build:
+      context: ./miners/lolminer
+      dockerfile: Dockerfile
+    container_name: mining-nvidia
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - WALLET=${WALLET}
+      - WORKER=${WORKER:-worker1}
+      - GPU_TYPE=nvidia
+    volumes:
+      - mining-config:/config
+    networks:
+      - mining-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
